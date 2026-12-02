@@ -87,14 +87,25 @@ def lock_lot(conn: sqlite3.Connection, lot_id: int, actor: str) -> dict:
         return lot
     key = locks_svc.lot_lock_key(lot_id)
     locks_svc.acquire(conn, key, actor, "锁定配组")
+    err: Exception | None = None
     try:
         spools = list_spools(conn, lot_id)
         if len(spools) < 1:
             raise RuleError("无纱锭不可锁定")
         conn.execute("UPDATE yarn_lots SET locked=1 WHERE id=?", (lot_id,))
         audit_svc.write(conn, actor, "lock_lot", lot["lot_code"], f"spools={len(spools)}")
+    except RuleError as e:
+        err = e
+    except Exception as e:  # noqa: BLE001
+        err = e
     finally:
+        if err is not None:
+            # 先整体回滚：locked 更新与本事务内的锁行 INSERT 一并撤销
+            conn.rollback()
+        # 成功路径在事务内删锁；失败路径锁行已随回滚消失，release 幂等返回
         locks_svc.release(conn, key, actor)
+    if err is not None:
+        raise err
     return get_lot(conn, lot_id)  # type: ignore[return-value]
 
 

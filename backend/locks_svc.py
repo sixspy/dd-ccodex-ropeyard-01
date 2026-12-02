@@ -29,6 +29,7 @@ def acquire(conn: sqlite3.Connection, lock_key: str, holder: str, reason: str) -
 def release(conn: sqlite3.Connection, lock_key: str, holder: str) -> None:
     row = conn.execute("SELECT * FROM yard_locks WHERE lock_key=?", (lock_key,)).fetchone()
     if not row:
+        # 事务已回滚时锁行随之消失，释放按幂等处理，避免掩盖原始业务异常
         return
     if row["holder"] != holder:
         raise RuleError("无权释放他人锁")

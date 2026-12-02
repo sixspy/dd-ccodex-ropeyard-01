@@ -67,6 +67,13 @@ def open_run(
     actor: str,
     note: str = "",
 ) -> dict:
+    """路径甲：配组锁定闸与正式机次插入捆进同一事务，失败则正式机次区零新增。
+
+    - 取 yarn-lot 互斥锁，与 yarn_svc.lock_lot 共用锁键，杜绝锁定/开机次争用；
+    - 锁内重读配组锁定戳（check-then-act 收口），未锁定整笔拒绝；
+    - 任一环节失败显式 rollback，run/links/机台状态/审计不留半写脏影；
+    - 不设影子机次簿，未锁定意图没有第三路可落。
+    """
     lot = yarn_svc.get_lot(conn, lot_id)
     assert_lot_locked_for_run(lot)
     machine = row_dict(conn.execute("SELECT * FROM machines WHERE id=?", (machine_id,)).fetchone())
@@ -82,7 +89,14 @@ def open_run(
             raise RuleError(f"纱锭 {sid} 不属于本批")
         if float(sp["residual_m"]) <= 0:
             raise RuleError(f"纱锭 {sid} 已用尽")
+
+    key = locks_svc.lot_lock_key(int(lot_id))
+    locks_svc.acquire(conn, key, actor, "开捻绳机次")
+    err: Exception | None = None
     try:
+        # 锁内重读锁定戳：抢锁窗口里配组状态若被改动，按未锁定整笔拒绝
+        locked_lot = yarn_svc.get_lot(conn, lot_id)
+        assert_lot_locked_for_run(locked_lot)
         conn.execute(
             "INSERT INTO twist_runs(run_code,machine_id,lot_id,target_tpi,status,closed,closed_at,operator,note,created_at) "
             "VALUES(?,?,?,?,?,?,?,?,?,?)",
@@ -99,16 +113,33 @@ def open_run(
                 _now(),
             ),
         )
+        run_id = conn.execute("SELECT last_insert_rowid() AS i").fetchone()["i"]
+        for sid in spool_ids:
+            conn.execute(
+                "INSERT INTO twist_spool_links(run_id,spool_id,meters_fed) VALUES(?,?,0)",
+                (run_id, sid),
+            )
+        conn.execute("UPDATE machines SET status=? WHERE id=?", ("运转", machine_id))
+        audit_svc.write(conn, actor, "open_run", run_code, f"machine={machine_id} lot={lot_id}")
+    except RuleError as e:
+        err = e  # 业务拒绝：正式机次区一行都不增
     except sqlite3.IntegrityError as e:
-        raise RuleError("机次号已存在") from e
-    run_id = conn.execute("SELECT last_insert_rowid() AS i").fetchone()["i"]
-    for sid in spool_ids:
-        conn.execute(
-            "INSERT INTO twist_spool_links(run_id,spool_id,meters_fed) VALUES(?,?,0)",
-            (run_id, sid),
-        )
-    conn.execute("UPDATE machines SET status=? WHERE id=?", ("运转", machine_id))
-    audit_svc.write(conn, actor, "open_run", run_code, f"machine={machine_id} lot={lot_id}")
+        # 同事务回滚禁止半写；机次号 UNIQUE 撞号给明确文案，其余约束保留原因
+        if "twist_runs.run_code" in str(e) or "run_code" in str(e):
+            err = RuleError("机次号已存在")
+        else:
+            err = RuleError(f"数据约束冲突，开机次整笔回滚: {e}")
+        err.__cause__ = e
+    except Exception as e:  # noqa: BLE001
+        err = e  # 后段故障：脏事务就地收口，不留给下一次 commit
+    finally:
+        if err is not None:
+            # 先整体回滚：run/links/机台/审计连同本事务内的锁行 INSERT 一并撤销
+            conn.rollback()
+        # 成功路径在事务内删锁（随后续 commit 落库）；失败路径锁行已随回滚消失，幂等返回
+        locks_svc.release(conn, key, actor)
+    if err is not None:
+        raise err
     return get_run(conn, run_id)  # type: ignore[return-value]
 
 

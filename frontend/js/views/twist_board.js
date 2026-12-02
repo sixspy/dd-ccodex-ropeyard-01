@@ -10,6 +10,16 @@ const ViewTwistBoard = {
       detail: null,
     };
   },
+  computed: {
+    selectedLot() {
+      return (this.lots || []).find((l) => l.id === Number(this.form.lot_id)) || null;
+    },
+    // 唯一可开跑口径：选定配组且该配组锁定戳为已锁；工段长签不得顶替锁定主键
+    openAllowed() {
+      const lot = this.selectedLot;
+      return !!lot && !!lot.locked;
+    },
+  },
   async mounted() {
     await this.reload();
   },
@@ -24,6 +34,16 @@ const ViewTwistBoard = {
       }
     },
     async openRun() {
+      // 前置硬闸：未锁定配组上的机次号视作脏影，禁止发正式开机次请求
+      const lot = this.selectedLot;
+      if (!lot) {
+        this.$emit("msg", "请先选定纱锭配组");
+        return;
+      }
+      if (!lot.locked) {
+        this.$emit("msg", "纱锭批未锁定，禁止开捻绳机次（未锁机次号视作脏影）");
+        return;
+      }
       try {
         const spool_ids = String(this.form.spool_ids)
           .split(",")
@@ -91,12 +111,12 @@ const ViewTwistBoard = {
         <label>纱锭批
           <select v-model="form.lot_id">
             <option :value="null">选择</option>
-            <option v-for="l in lots" :key="l.id" :value="l.id">{{ l.lot_code }}{{ l.locked?'':'（未锁）' }}</option>
+            <option v-for="l in lots" :key="l.id" :value="l.id">{{ l.lot_code }}{{ l.locked?'（已锁）':'（未锁·禁开机次）' }}</option>
           </select>
         </label>
         <label>目标捻度<input type="number" step="0.1" v-model.number="form.target_tpi"/></label>
         <label>纱锭ID逗号分隔<input v-model="form.spool_ids" placeholder="1,2"/></label>
-        <button class="btn" @click="openRun">开机次</button>
+        <button class="btn" :disabled="!openAllowed" :title="openAllowed?'':'未锁定配组禁止开捻绳机次'" @click="openRun">开机次</button>
       </div>
       <table>
         <thead><tr><th>机次</th><th>设备</th><th>批</th><th>目标捻</th><th>状态</th><th></th></tr></thead>
